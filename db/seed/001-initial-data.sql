@@ -39,9 +39,9 @@ INSERT INTO ingredient_quantity (recipe_id, ingredient_id, quantity, unit, is_re
 
 INSERT INTO ingredient_batch (batch_id, ingredient_id, batch_number, supplier_name, received_at, expire_at, quantity, remaining, status) VALUES
     (-1, -1, 'DOUGH-01', 'Учебный поставщик', '2026-10-01', '2026-12-31', 99999999, 99999999, 'active'),
-    (-2, -2, 'SAUCE-01', 'Учебный поставщик', '2026-10-01', '2026-12-31', 80000, 80000, 'active'),
-    (-3, -3, 'CHEESE-01', 'Учебный поставщик', '2026-10-01', '2026-12-31', 80000, 80000, 'active'),
-    (-4, -4, 'PEPPERONI-01', 'Учебный поставщик', '2026-10-01', '2026-12-31', 80000, 80000, 'active'),
+    (-2, -2, 'SAUCE-01', 'Учебный поставщик', '2026-10-01', '2026-12-31', 99999999, 99999999, 'active'),
+    (-3, -3, 'CHEESE-01', 'Учебный поставщик', '2026-10-01', '2026-12-31', 99999999, 99999999, 'active'),
+    (-4, -4, 'PEPPERONI-01', 'Учебный поставщик', '2026-10-01', '2026-12-31', 99999999, 99999999, 'active'),
     (-5, -1, 'DOUGH-EXPIRED', 'Учебный поставщик', '2026-09-01', '2026-09-20', 2000, 2000, 'expired');
 
 INSERT INTO delivery_area (area_id, restaurant_id, code, name, area_type, boundary, min_delivery_time, delivery_fee, valid_from) VALUES

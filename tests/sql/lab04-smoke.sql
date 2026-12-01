@@ -11,13 +11,11 @@ BEGIN
     IF EXISTS (
         SELECT 1
         FROM customer_order AS orders
-        LEFT JOIN LATERAL (
-            SELECT status
+        LEFT JOIN (
+            SELECT DISTINCT ON (order_id) order_id, status
             FROM status_event
-            WHERE order_id = orders.order_id
-            ORDER BY event_time DESC, event_id DESC
-            LIMIT 1
-        ) AS latest ON true
+            ORDER BY order_id, event_time DESC, event_id DESC
+        ) AS latest USING (order_id)
         WHERE latest.status IS DISTINCT FROM orders.current_status
     ) THEN
         RAISE EXCEPTION 'Order status differs from its latest event';
@@ -32,11 +30,15 @@ BEGIN
         RAISE EXCEPTION 'Order total differs from its items';
     END IF;
     IF EXISTS (
-        SELECT 1 FROM client
-        WHERE bonus_balance <> COALESCE((
-            SELECT sum(amount) FROM bonus_transaction
-            WHERE client_id = client.client_id AND operation_type = 'accrual'
-        ), 0)
+        SELECT 1
+        FROM client
+        LEFT JOIN (
+            SELECT client_id, sum(amount) AS amount
+            FROM bonus_transaction
+            WHERE operation_type = 'accrual'
+            GROUP BY client_id
+        ) AS accrual USING (client_id)
+        WHERE bonus_balance <> COALESCE(accrual.amount, 0)
     ) THEN
         RAISE EXCEPTION 'Bonus balance differs from generated accruals';
     END IF;

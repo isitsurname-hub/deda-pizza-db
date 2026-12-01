@@ -14,6 +14,13 @@ CATALOG = (
     (-5, -2, -2, 650),
 )
 
+RECIPE_NORMS = {
+    -2: {-1: 200, -2: 50, -3: 75},
+    -3: {-1: 200, -2: 50, -3: 70, -4: 55},
+    -4: {-1: 260, -2: 60, -3: 95},
+    -5: {-1: 260, -2: 60, -3: 90, -4: 70},
+}
+
 COLUMNS = {
     "client": "client_id, full_name, phone, bonus_balance, registered_at",
     "customer_order": (
@@ -23,11 +30,11 @@ COLUMNS = {
     ),
     "order_item": "order_item_id, order_id, pizza_id, size_id, recipe_id, quantity, unit_price, total_price",
     "position_modification": (
-        "order_item_id, change_id, change_type, ingredient_id, pizza_partner_id, "
+        "order_item_id, size_id, change_id, change_type, ingredient_id, pizza_partner_id, partner_recipe_id, "
         "target_half, quantity, price_delta, created_at"
     ),
     "status_event": "order_id, status, employee_id, event_time, reason",
-    "ingredient_writeoff": "restaurant_id, ingredient_id, batch_id, order_item_id, quantity, reason, created_at",
+    "ingredient_writeoff": "restaurant_id, ingredient_id, batch_id, order_item_id, quantity, reason, comment, created_at",
     "courier_route": (
         "route_id, restaurant_id, courier_id, route_date, planned_start_at, "
         "actual_start_at, planned_end_at, actual_end_at, status"
@@ -52,13 +59,33 @@ def sql_literal(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def ingredient_use(recipe, modification):
+    norms = RECIPE_NORMS[recipe]
+    amounts = {ingredient: Decimal(amount) for ingredient, amount in norms.items()}
+    if modification is None:
+        return amounts
+
+    _, kind, ingredient, _, partner_recipe, _, portions, _ = modification
+    if kind == "HALF":
+        partner = RECIPE_NORMS[partner_recipe]
+        return {
+            key: Decimal(norms.get(key, 0) + partner.get(key, 0)) / 2
+            for key in sorted(norms.keys() | partner.keys(), reverse=True)
+        }
+    if kind == "ADD":
+        amounts[ingredient] += portions * norms[ingredient]
+    else:
+        amounts.pop(ingredient)
+    return amounts
+
+
 def build_rows(order_count, seed):
     random = Random(seed)
     rows = {table: [] for table in COLUMNS}
     client_count = max(10, (order_count + 2) // 3)
     balances = [0] * client_count
     start = datetime(2026, 10, 5, 12)
-    total_dough = 0
+    stock_used = {ingredient: Decimal(0) for ingredient in (-1, -2, -3, -4)}
 
     for number in range(1, order_count + 1):
         order_id = -number
@@ -81,11 +108,11 @@ def build_rows(order_count, seed):
         mod = None
 
         if recipe == -2 and number % 3 == 0:
-            mod, price = (-1, "ADD", -3, None, "whole", 1, 50), price + 50
+            mod, price = (-1, "ADD", -3, None, None, "whole", 1, 50), price + 50
         elif recipe == -2 and number % 3 == 1:
-            mod, price = (-3, "HALF", None, -2, "whole", None, 40), price + 40
+            mod, price = (-3, "HALF", None, -2, -3, "whole", None, 40), price + 40
         elif recipe == -3 and number % 3 == 0:
-            mod, price = (-2, "REMOVE", -4, None, "whole", None, -30), price - 30
+            mod, price = (-2, "REMOVE", -4, None, None, "whole", None, -30), price - 30
 
         if outcome == 0:
             state, reason = "cancelled", "Отмена до начала приготовления"
@@ -94,23 +121,30 @@ def build_rows(order_count, seed):
 
         total = price * quantity
         discount = Decimal(total) / 10 if number % 5 == 0 else Decimal(0)
-        pay_at = None if state == "cancelled" else paid
+        applied_discount = Decimal(0) if state == "cancelled" else discount
+        cooked_then_cancelled = state == "cancelled" and number % 2 == 0
+        if cooked_then_cancelled:
+            reason = "Отмена после начала приготовления"
+        pay_at = None if state == "cancelled" and not cooked_then_cancelled else paid
         rows["customer_order"].append((
             order_id, restaurant, client_id, kind, address if kind == "delivery" else None,
             restaurant if kind == "delivery" else None, created, ready, total,
-            discount, total - discount, "card" if pay_at else None, pay_at,
+            applied_discount, total - applied_discount, "card" if pay_at else None, pay_at,
             state, reason if state == "cancelled" else None,
         ))
         rows["order_item"].append((order_id, order_id, pizza, size, recipe, quantity, price, total))
         if mod:
-            rows["position_modification"].append((order_id, *mod, created))
+            rows["position_modification"].append((order_id, size, *mod, created))
         rows["status_event"].append((order_id, "accepted", manager, created, None))
         if state == "cancelled":
-            rows["status_event"].append((order_id, state, manager, paid, reason))
+            if cooked_then_cancelled:
+                rows["status_event"].extend((
+                    (order_id, "paid", manager, paid, None),
+                    (order_id, "cooking_started", manager, cooking, None),
+                ))
+            cancelled_at = ready if cooked_then_cancelled else paid
+            rows["status_event"].append((order_id, state, manager, cancelled_at, reason))
         else:
-            dough = (200 if size == -1 else 260) * quantity
-            total_dough += dough
-            rows["ingredient_writeoff"].append((restaurant, -1, -1, order_id, dough, "production", cooking))
             rows["status_event"].extend((
                 (order_id, "paid", manager, paid, None),
                 (order_id, "cooking_started", manager, cooking, None),
@@ -127,6 +161,16 @@ def build_rows(order_count, seed):
                     "delivered" if state == "completed" else "not_delivered", reason,
                 ))
             rows["status_event"].append((order_id, state, courier if kind == "delivery" else manager, delivered, reason))
+        if state == "completed" or cooked_then_cancelled:
+            writeoff_reason = "cancellation" if cooked_then_cancelled else "production"
+            writeoff_time = cancelled_at if cooked_then_cancelled else delivered
+            for ingredient, amount in ingredient_use(recipe, mod).items():
+                used = amount * quantity
+                stock_used[ingredient] += used
+                rows["ingredient_writeoff"].append((
+                    restaurant, ingredient, ingredient, order_id, used, writeoff_reason,
+                    reason if cooked_then_cancelled else None, writeoff_time,
+                ))
         if discount:
             rows["applied_promocode"].append((order_id, -1, "DEDA10", "percent", 10, discount, created))
 
@@ -145,10 +189,10 @@ def build_rows(order_count, seed):
             -(index + 1), f"Тестовый клиент {index + 1}", f"+7999{index:07d}",
             balance, start - timedelta(days=30),
         ))
-    return rows, total_dough
+    return rows, stock_used
 
 
-def write_dataset(output, rows, total_dough):
+def write_dataset(output, rows, stock_used):
     with output.open("w", encoding="utf-8", newline="\n") as sql:
         sql.write("SET LOCAL search_path TO deda_pizza, pg_catalog;\n")
         for table, records in rows.items():
@@ -158,9 +202,10 @@ def write_dataset(output, rows, total_dough):
                 values = (f"({', '.join(map(sql_literal, row))})" for row in batch)
                 sql.write(f"INSERT INTO {table} ({columns}) VALUES\n")
                 sql.write(",\n".join(values) + ";\n")
-        sql.write(
-            f"UPDATE ingredient_batch SET remaining = remaining - {total_dough} WHERE batch_id = -1;\n"
-        )
+        for batch, amount in stock_used.items():
+            sql.write(
+                f"UPDATE ingredient_batch SET remaining = remaining - {amount} WHERE batch_id = {batch};\n"
+            )
 
 
 def main():
@@ -171,8 +216,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.orders <= 100_000:
         parser.error("--orders must be between 1 and 100000")
-    rows, total_dough = build_rows(args.orders, args.seed)
-    write_dataset(args.output, rows, total_dough)
+    rows, stock_used = build_rows(args.orders, args.seed)
+    write_dataset(args.output, rows, stock_used)
 
 
 if __name__ == "__main__":
