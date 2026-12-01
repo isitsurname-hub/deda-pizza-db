@@ -1,0 +1,179 @@
+"""Generate reproducible synthetic orders for the Lab 4 seed catalog."""
+
+import argparse
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from random import Random
+
+
+CATALOG = (
+    (-2, -1, -1, 420),
+    (-3, -2, -1, 500),
+    (-4, -1, -2, 550),
+    (-5, -2, -2, 650),
+)
+
+COLUMNS = {
+    "client": "client_id, full_name, phone, bonus_balance, registered_at",
+    "customer_order": (
+        "order_id, restaurant_id, client_id, order_type, delivery_address, "
+        "delivery_area_id, created_at, planned_ready_at, total_amount, "
+        "discount_amount, payable_amount, payment_method, paid_at, current_status, cancel_reason"
+    ),
+    "order_item": "order_item_id, order_id, pizza_id, size_id, recipe_id, quantity, unit_price, total_price",
+    "position_modification": (
+        "order_item_id, change_id, change_type, ingredient_id, pizza_partner_id, "
+        "target_half, quantity, price_delta, created_at"
+    ),
+    "status_event": "order_id, status, employee_id, event_time, reason",
+    "ingredient_writeoff": "restaurant_id, ingredient_id, batch_id, order_item_id, quantity, reason, created_at",
+    "courier_route": (
+        "route_id, restaurant_id, courier_id, route_date, planned_start_at, "
+        "actual_start_at, planned_end_at, actual_end_at, status"
+    ),
+    "route_point": (
+        "route_id, order_id, sequence, planned_arrival_at, actual_arrival_at, "
+        "delivery_status, not_delivered_reason"
+    ),
+    "applied_promocode": (
+        "order_id, promocode_id, code_snapshot, discount_type_snapshot, "
+        "discount_value_snapshot, discount_amount, applied_at"
+    ),
+    "bonus_transaction": "client_id, order_id, operation_type, amount, balance_after, created_at",
+}
+
+
+def sql_literal(value):
+    if value is None:
+        return "NULL"
+    if isinstance(value, (int, Decimal)):
+        return str(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_rows(order_count, seed):
+    random = Random(seed)
+    rows = {table: [] for table in COLUMNS}
+    client_count = max(10, (order_count + 2) // 3)
+    balances = [0] * client_count
+    start = datetime(2026, 10, 5, 12)
+    total_dough = 0
+
+    for number in range(1, order_count + 1):
+        order_id = -number
+        client_index = random.randrange(client_count - 1)
+        client_id = -(client_index + 1)
+        center = random.randrange(2) == 0
+        restaurant, manager, courier = (-1, -1, -2) if center else (-2, -3, -4)
+        address = "Москва, ул. Тверская, 1" if center else "Москва, Ленинградский проспект, 10"
+        recipe, pizza, size, price = random.choice(CATALOG)
+        quantity = random.randint(1, 3)
+        created = start + timedelta(minutes=(number - 1) * 14400 / order_count)
+        paid = created + timedelta(minutes=2)
+        cooking = paid + timedelta(minutes=3)
+        ready = cooking + timedelta(minutes=random.randint(7, 24))
+        delivered = ready + timedelta(minutes=20)
+        kind = random.choice(("delivery", "takeaway", "dine_in"))
+        outcome = random.randrange(10)
+        state = "completed"
+        reason = None
+        mod = None
+
+        if recipe == -2 and number % 3 == 0:
+            mod, price = (-1, "ADD", -3, None, "whole", 1, 50), price + 50
+        elif recipe == -2 and number % 3 == 1:
+            mod, price = (-3, "HALF", None, -2, "whole", None, 40), price + 40
+        elif recipe == -3 and number % 3 == 0:
+            mod, price = (-2, "REMOVE", -4, None, "whole", None, -30), price - 30
+
+        if outcome == 0:
+            state, reason = "cancelled", "Отмена до начала приготовления"
+        elif kind == "delivery" and outcome == 1:
+            state, reason = "returned_to_restaurant", "Клиент не вышел на связь"
+
+        total = price * quantity
+        discount = Decimal(total) / 10 if number % 5 == 0 else Decimal(0)
+        pay_at = None if state == "cancelled" else paid
+        rows["customer_order"].append((
+            order_id, restaurant, client_id, kind, address if kind == "delivery" else None,
+            restaurant if kind == "delivery" else None, created, ready, total,
+            discount, total - discount, "card" if pay_at else None, pay_at,
+            state, reason if state == "cancelled" else None,
+        ))
+        rows["order_item"].append((order_id, order_id, pizza, size, recipe, quantity, price, total))
+        if mod:
+            rows["position_modification"].append((order_id, *mod, created))
+        rows["status_event"].append((order_id, "accepted", manager, created, None))
+        if state == "cancelled":
+            rows["status_event"].append((order_id, state, manager, paid, reason))
+        else:
+            dough = (200 if size == -1 else 260) * quantity
+            total_dough += dough
+            rows["ingredient_writeoff"].append((restaurant, -1, -1, order_id, dough, "production", cooking))
+            rows["status_event"].extend((
+                (order_id, "paid", manager, paid, None),
+                (order_id, "cooking_started", manager, cooking, None),
+                (order_id, "ready", manager, ready, None),
+            ))
+            if kind == "delivery":
+                departure = ready + timedelta(minutes=2)
+                rows["status_event"].append((order_id, "handed_to_courier", courier, departure, None))
+                rows["courier_route"].append((
+                    order_id, restaurant, courier, departure.date(), departure, departure, delivered, delivered, "completed",
+                ))
+                rows["route_point"].append((
+                    order_id, order_id, 1, delivered, delivered,
+                    "delivered" if state == "completed" else "not_delivered", reason,
+                ))
+            rows["status_event"].append((order_id, state, courier if kind == "delivery" else manager, delivered, reason))
+        if discount:
+            rows["applied_promocode"].append((order_id, -1, "DEDA10", "percent", 10, discount, created))
+
+        if state == "completed":
+            accrual = max(1, int((total - discount) / 20))
+            rows["bonus_transaction"].append((client_id, order_id, "accrual", accrual, None, delivered))
+
+    rows["bonus_transaction"].sort(key=lambda row: row[-1])
+    for index, (client_id, order_id, operation, amount, _, happened_at) in enumerate(rows["bonus_transaction"]):
+        client_index = -client_id - 1
+        balances[client_index] += amount
+        rows["bonus_transaction"][index] = (client_id, order_id, operation, amount, balances[client_index], happened_at)
+
+    for index, balance in enumerate(balances):
+        rows["client"].append((
+            -(index + 1), f"Тестовый клиент {index + 1}", f"+7999{index:07d}",
+            balance, start - timedelta(days=30),
+        ))
+    return rows, total_dough
+
+
+def write_dataset(output, rows, total_dough):
+    with output.open("w", encoding="utf-8", newline="\n") as sql:
+        sql.write("SET LOCAL search_path TO deda_pizza, pg_catalog;\n")
+        for table, records in rows.items():
+            columns = COLUMNS[table]
+            for start in range(0, len(records), 500):
+                batch = records[start:start + 500]
+                values = (f"({', '.join(map(sql_literal, row))})" for row in batch)
+                sql.write(f"INSERT INTO {table} ({columns}) VALUES\n")
+                sql.write(",\n".join(values) + ";\n")
+        sql.write(
+            f"UPDATE ingredient_batch SET remaining = remaining - {total_dough} WHERE batch_id = -1;\n"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--orders", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=79)
+    args = parser.parse_args()
+    if not 1 <= args.orders <= 100_000:
+        parser.error("--orders must be between 1 and 100000")
+    rows, total_dough = build_rows(args.orders, args.seed)
+    write_dataset(args.output, rows, total_dough)
+
+
+if __name__ == "__main__":
+    main()
