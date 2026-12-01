@@ -21,11 +21,12 @@ BEGIN
         RAISE EXCEPTION 'Order status differs from its latest event';
     END IF;
     IF EXISTS (
-        SELECT 1
-        FROM customer_order AS orders
-        LEFT JOIN order_item USING (order_id)
-        GROUP BY orders.order_id
-        HAVING sum(order_item.total_price) IS DISTINCT FROM orders.total_amount
+        SELECT order_id, total_amount
+        FROM customer_order
+        EXCEPT
+        SELECT order_id, sum(total_price)
+        FROM order_item
+        GROUP BY order_id
     ) THEN
         RAISE EXCEPTION 'Order total differs from its items';
     END IF;
