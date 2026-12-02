@@ -1,10 +1,15 @@
-"""Generate reproducible synthetic orders for the Lab 4 seed catalog."""
+"""Generate and load reproducible Lab 4 test data into PostgreSQL."""
 
 import argparse
+import sys
 from datetime import datetime, timedelta
 from decimal import Decimal
+from getpass import getpass
 from pathlib import Path
 from random import Random
+
+import psycopg
+from psycopg import sql
 
 
 CATALOG = (
@@ -49,14 +54,6 @@ COLUMNS = {
     ),
     "bonus_transaction": "client_id, order_id, operation_type, amount, balance_after, created_at",
 }
-
-
-def sql_literal(value):
-    if value is None:
-        return "NULL"
-    if isinstance(value, (int, Decimal)):
-        return str(value)
-    return "'" + str(value).replace("'", "''") + "'"
 
 
 def ingredient_use(recipe, modification):
@@ -192,33 +189,77 @@ def build_rows(order_count, seed):
     return rows, stock_used
 
 
-def write_dataset(output, rows, stock_used):
-    with output.open("w", encoding="utf-8", newline="\n") as sql:
-        sql.write("SET LOCAL search_path TO deda_pizza, pg_catalog;\n")
+def prompt_password(user):
+    if sys.stdin.isatty():
+        return getpass(f"PostgreSQL password for {user}: ")
+
+    import tkinter
+    from tkinter import simpledialog
+
+    window = tkinter.Tk()
+    window.withdraw()
+    try:
+        return simpledialog.askstring("PostgreSQL", f"Password for {user}:", show="•", parent=window)
+    finally:
+        window.destroy()
+
+
+def load_dataset(connection, rows, stock_used):
+    checks = Path(__file__).resolve().parents[1] / "tests" / "sql" / "lab04-smoke.sql"
+    with connection.cursor() as cursor:
+        cursor.execute("SET LOCAL search_path TO deda_pizza, pg_catalog")
+        # Serialize fixture loads and reject an already populated order dataset.
+        cursor.execute("LOCK TABLE customer_order IN SHARE ROW EXCLUSIVE MODE")
+        if cursor.execute("SELECT EXISTS (SELECT 1 FROM customer_order)").fetchone()[0]:
+            raise ValueError("This database already has orders. Use a fresh lab database for the fixture.")
+
         for table, records in rows.items():
-            columns = COLUMNS[table]
-            for start in range(0, len(records), 500):
-                batch = records[start:start + 500]
-                values = (f"({', '.join(map(sql_literal, row))})" for row in batch)
-                sql.write(f"INSERT INTO {table} ({columns}) VALUES\n")
-                sql.write(",\n".join(values) + ";\n")
-        for batch, amount in stock_used.items():
-            sql.write(
-                f"UPDATE ingredient_batch SET remaining = remaining - {amount} WHERE batch_id = {batch};\n"
-            )
+            if not records:
+                continue
+            columns = sql.SQL(", ").join(map(sql.Identifier, COLUMNS[table].split(", ")))
+            statement = sql.SQL("COPY {} ({}) FROM STDIN").format(sql.Identifier(table), columns)
+            with cursor.copy(statement) as copy:
+                for record in records:
+                    copy.write_row(record)
+
+        cursor.executemany(
+            "UPDATE ingredient_batch SET remaining = remaining - %s WHERE batch_id = %s",
+            [(amount, batch) for batch, amount in stock_used.items()],
+        )
+        cursor.execute(checks.read_text(encoding="utf-8"))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("--db", default="deda_pizza")
+    parser.add_argument("--user", default="postgres")
+    parser.add_argument("--port", type=int, default=5432)
     parser.add_argument("--orders", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=79)
+    parser.add_argument("--use-saved-password", action="store_true", help="Use PostgreSQL client authentication settings")
     args = parser.parse_args()
     if not 1 <= args.orders <= 100_000:
         parser.error("--orders must be between 1 and 100000")
-    rows, stock_used = build_rows(args.orders, args.seed)
-    write_dataset(args.output, rows, stock_used)
+
+    password = None if args.use_saved_password else prompt_password(args.user)
+    if not args.use_saved_password and password is None:
+        print("Load cancelled.")
+        return 0
+    try:
+        with psycopg.connect(
+            host="localhost", port=args.port, dbname=args.db, user=args.user,
+            password=password, connect_timeout=5,
+        ) as connection:
+            rows, stock_used = build_rows(args.orders, args.seed)
+            load_dataset(connection, rows, stock_used)
+    except (psycopg.Error, ValueError) as error:
+        print(f"Load failed: {error}", file=sys.stderr)
+        return 1
+
+    print(f"Loaded {len(rows['customer_order']):,} orders and {len(rows['status_event']):,} status events.")
+    print("Database checks passed.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

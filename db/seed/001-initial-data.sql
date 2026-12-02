@@ -1,3 +1,5 @@
+SET LOCAL search_path TO deda_pizza, pg_catalog;
+
 -- Negative fixture identifiers leave the identity sequences available for new rows.
 INSERT INTO restaurant (restaurant_id, code, name, address, opens_at, closes_at) VALUES
     (-1, 'MSK-01', 'Деда Пицца — Центр', 'Москва, ул. Тверская, 1', '09:00', '23:00'),
